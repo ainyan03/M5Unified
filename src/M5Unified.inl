@@ -709,11 +709,16 @@ static constexpr const uint8_t _pin_table_mbus[][31] = {
     if (!enabled)
     {
       if (speaker) m5gfx::gpio_lo(GPIO_NUM_45);
+      // Playback and capture share the clocks and the analog bias, so while the
+      // other side is running, power down only the converter of this side.
       static constexpr uint8_t stop_playback[] = { 2, 0x12, 0x02, 0 };
-      static constexpr uint8_t stop_capture[] = {
-        2, 0x0d, 0xfc, 2, 0x0e, 0x6a, 2, 0x00, 0x00, 0
+      static constexpr uint8_t stop_capture[]  = { 2, 0x0e, 0x6a, 0 };
+      static constexpr uint8_t standby[] = {
+        2, 0x12, 0x02, 2, 0x0e, 0x6a, 2, 0x0d, 0xfc, 2, 0x00, 0x00, 0
       };
-      return in_i2c_bulk_write(es8311_i2c_addr0, speaker ? stop_playback : stop_capture, 100000, 3);
+      const bool other_running = speaker ? self->Mic.isRunning() : self->Speaker.isRunning();
+      return in_i2c_bulk_write(es8311_i2c_addr0
+                             , !other_running ? standby : speaker ? stop_playback : stop_capture, 100000, 3);
     }
     if (!pm1.setGPIOOutput(M5PM1_Class::gpio4, true)) return false;
     self->delay(10);
