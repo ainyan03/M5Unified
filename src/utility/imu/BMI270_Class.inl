@@ -50,6 +50,7 @@ namespace m5
 
     writeRegister8(CMD_REG_ADDR, SOFT_RESET_CMD); // software reset.
     _motion_interrupt_saved = false;
+    _int_pin_active_high = true;
     // Bosch requires 2 ms after soft reset. Add one tick to cover tick phase.
     vTaskDelay(pdMS_TO_TICKS(2) + 1);
     {
@@ -96,14 +97,8 @@ namespace m5
   {
     if (threshold > 0x7ff || duration > 0x1fff) return false;
     uint8_t power, page;
-    if (!readRegister(PWR_CONF_ADDR, &power, 1) || !readRegister(FEAT_PAGE_ADDR, &page, 1)) return false;
-    if (enabled && !_motion_interrupt_saved)
-    {
-      if (!readRegister(INT1_IO_CTRL_ADDR, &_motion_int1_io_ctrl, 1)
-       || !readRegister(INT_MAP_DATA_ADDR, &_motion_int_map_data, 1)) return false;
-      _motion_interrupt_saved = true;
-    }
-    if (!writeRegister8(PWR_CONF_ADDR, power & ~1u)) return false;
+    if (!readRegister(PWR_CONF_ADDR, &power, 1) || !readRegister(FEAT_PAGE_ADDR, &page, 1)
+     || !writeRegister8(PWR_CONF_ADDR, power & ~1u)) return false;
     vTaskDelay(1);
     uint8_t feature[16];
     bool ok = bitOff(INT1_MAP_FEAT_ADDR, 0x40)
@@ -119,19 +114,70 @@ namespace m5
       feature[15] = (feature[15] & 0x78) | (threshold >> 8) | (enabled ? 0x80 : 0);
       ok = writeRegister(FEATURES_REG_ADDR, feature, sizeof feature);
       if (enabled && ok)
-        ok = bitOff(INT_MAP_DATA_ADDR, 0x0f)
-          && writeRegister8(INT1_IO_CTRL_ADDR, 0x0a) && bitOn(INT1_MAP_FEAT_ADDR, 0x40);
-    }
-    if (!enabled && _motion_interrupt_saved)
-    {
-      bool restored = writeRegister8(INT1_IO_CTRL_ADDR, _motion_int1_io_ctrl);
-      restored = writeRegister8(INT_MAP_DATA_ADDR, _motion_int_map_data) && restored;
-      if (restored) _motion_interrupt_saved = false;
-      ok = restored && ok;
+      {
+        // INT_MAP_DATA is set to 0xFF by begin(), which also routes data-ready
+        // interrupts to INT1. Keep only the feature interrupt on INT1 so idle
+        // accelerometer samples cannot pull the wake pin active.
+        uint8_t int_map = 0;
+        uint8_t int1_io = 0;
+        if (!_motion_interrupt_saved)
+        { // Save the pre-interrupt routing once, so disabling can restore it;
+          // a second enable must not overwrite it with its own settings.
+          ok = readRegister(INT1_IO_CTRL_ADDR, &_motion_int1_io_ctrl, 1)
+            && readRegister(INT_MAP_DATA_ADDR, &_motion_int_map_data, 1);
+          if (ok)
+          {
+            _motion_interrupt_saved = true;
+            int1_io = _motion_int1_io_ctrl;
+            int_map = _motion_int_map_data;
+          }
+        }
+        else
+        {
+          ok = readRegister(INT_MAP_DATA_ADDR, &int_map, 1)
+            && readRegister(INT1_IO_CTRL_ADDR, &int1_io, 1);
+        }
+        if (ok)
+        { // Read-modify-write: keep unrelated INT1_IO_CTRL bits (such as
+          // open-drain), set the output-enable bit, and follow the polarity
+          // selected by setINTPinActiveLogic().
+          int1_io = (uint8_t)(((int1_io | 0x08u) & ~0x02u) | (_int_pin_active_high ? 0x02u : 0x00u));
+          ok = writeRegister8(INT_MAP_DATA_ADDR, int_map & 0xF0)
+            && writeRegister8(INT1_IO_CTRL_ADDR, int1_io)
+            && bitOn(INT1_MAP_FEAT_ADDR, 0x40);
+        }
+      }
+      else if (!enabled && ok && _motion_interrupt_saved)
+      { // Restore only the bits enable touched, by read-modify-write, so
+        // changes made since (INT1 polarity, other mappings) are kept.
+        uint8_t int1_io = 0;
+        uint8_t int_map = 0;
+        ok = readRegister(INT1_IO_CTRL_ADDR, &int1_io, 1)
+          && readRegister(INT_MAP_DATA_ADDR, &int_map, 1);
+        if (ok)
+        {
+          int1_io = (uint8_t)((int1_io & ~0x08u) | (_motion_int1_io_ctrl & 0x08u));
+          int1_io = (uint8_t)((int1_io & ~0x02u) | (_int_pin_active_high ? 0x02u : 0x00u));
+          int_map = (uint8_t)((int_map & 0xF0u) | (_motion_int_map_data & 0x0Fu));
+          ok = writeRegister8(INT1_IO_CTRL_ADDR, int1_io)
+            && writeRegister8(INT_MAP_DATA_ADDR, int_map);
+        }
+        if (ok) { _motion_interrupt_saved = false; }
+      }
     }
     bool restored = writeRegister8(FEAT_PAGE_ADDR, page);
     restored = writeRegister8(PWR_CONF_ADDR, power) && restored;
     return ok && restored;
+  }
+
+  bool BMI270_Class::setINTPinActiveLogic(bool level)
+  {
+    std::uint8_t reg = 0;
+    if (!readRegister(INT1_IO_CTRL_ADDR, &reg, 1)) return false;
+    reg = (reg & ~0x02u) | (level ? 0x02u : 0x00);
+    if (!writeRegister8(INT1_IO_CTRL_ADDR, reg)) return false;
+    _int_pin_active_high = level;
+    return true;
   }
 
   bool BMI270_Class::auxSetupMode(std::uint8_t i2c_addr)
